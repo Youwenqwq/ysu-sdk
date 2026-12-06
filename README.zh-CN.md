@@ -1,5 +1,7 @@
 # ysu-sdk
 
+> **已归档（Archived）：** 截至 2026-12-06，本 Python SDK 仍然可用，但存在 WAF 流控相关问题且已不再维护。请迁移至 Go 版本 SDK 与单文件 CLI：**[Youwenqwq/ysu-sdk-go](https://github.com/Youwenqwq/ysu-sdk-go)**。
+>
 > [English](README.md) | [中文](README.zh-CN.md)
 
 燕山大学统一身份认证（CAS）与教务系统的 Python SDK。
