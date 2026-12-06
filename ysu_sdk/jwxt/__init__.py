@@ -7,6 +7,13 @@ from ysu_sdk.jwxt.exceptions import (
     JWXTProtocolError,
     JWXTBusinessError,
 )
+from ysu_sdk.jwxt.grade_letters import (
+    GradeLetter,
+    YSU_GPA_BANDS,
+    letter_of_gpa,
+    letter_of_grade_level,
+    letter_of_score,
+)
 from ysu_sdk.jwxt.session import JWXTSession
 from ysu_sdk.jwxt.types import (
     AcademicCompletion,
@@ -48,6 +55,11 @@ __all__ = [
     "NotLoggedInError",
     "JWXTProtocolError",
     "JWXTBusinessError",
+    "GradeLetter",
+    "YSU_GPA_BANDS",
+    "letter_of_score",
+    "letter_of_grade_level",
+    "letter_of_gpa",
     "AcademicCompletion",
     "AcademicCompletionGroup",
     "AcademicWarning",

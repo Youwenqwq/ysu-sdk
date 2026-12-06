@@ -9,6 +9,7 @@ import datetime
 import functools
 import json
 import re
+import threading
 import time
 from typing import Any, Callable, TypeVar
 
@@ -73,6 +74,7 @@ def _emap_post(
     *,
     timeout: float = 30,
     referer: str | None = None,
+    cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """发送 EMAP 风格的 POST 请求并解析响应。
 
@@ -106,6 +108,7 @@ def _emap_post(
         url,
         data=data,
         headers=headers,
+        cookies=cookies,
         timeout=timeout,
     )
     resp.raise_for_status()
@@ -252,6 +255,9 @@ class JWXTClient:
         self.cas = cas_client
         self.timeout = timeout
         self.session = session if session is not None else requests.Session()
+        self._weu_store: dict[str, str] = {}
+        self._weu_lock = threading.Lock()
+        self._weu_local = threading.local()
         if jwxt_session is not None:
             jwxt_session.apply(self.session)
         # 不在此处 ensure_authorized：改为业务方法装饰器在首次调用时按需执行，
@@ -273,6 +279,8 @@ class JWXTClient:
 
         service = f"{JWXT_BASE_URL}/jwapp/sys/emaphome/portal/index.do"
         self.cas.authorize(service, session=self.session)
+        with self._weu_lock:
+            self._weu_store.clear()
 
     def _reauthorize(self) -> None:
         """显式作废当前 JWXT 会话，重新走 CAS 拿 ST。
@@ -291,6 +299,8 @@ class JWXTClient:
                 pass
         service = f"{JWXT_BASE_URL}/jwapp/sys/emaphome/portal/index.do"
         self.cas.authorize(service, session=self.session)
+        with self._weu_lock:
+            self._weu_store.clear()
 
     def session_snapshot(self) -> JWXTSession:
         """从当前 session 提取一份新鲜的 :class:`JWXTSession`。
@@ -301,27 +311,41 @@ class JWXTClient:
         return JWXTSession.from_session(self.session)
 
     def _ensure_weu(self, app_id: str) -> None:
-        """访问应用首页以刷新 ``_WEU`` 权限 token。
+        """按 ``app_id`` 隔离获取并缓存 ``_WEU`` 权限 token，支持并发调用不同应用。"""
+        self._weu_local.app_id = app_id
+        with self._weu_lock:
+            if app_id in self._weu_store:
+                return
 
-        EMAP 平台为每个应用签发独立的 ``_WEU``，直接调用 API 时若 token
-        不对应目标应用会返回 404。通过访问 ``appShow.do`` 可令服务端
-        下发正确的 ``_WEU``。
-        """
         url = f"{JWXT_BASE_URL}/jwapp/sys/emaphome/appShow.do"
-        try:
-            resp = self.session.get(
-                url,
-                params={"id": app_id},
-                headers={
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                },
-                timeout=self.timeout,
-                allow_redirects=True,
+        with self._weu_lock:
+            if app_id in self._weu_store:
+                return
+
+            temp_session = requests.Session()
+            for cookie in self.session.cookies:
+                if cookie.name != "_WEU":
+                    temp_session.cookies.set_cookie(cookie)
+
+            try:
+                temp_session.get(
+                    url,
+                    params={"id": app_id},
+                    headers={
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    },
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                )
+            except requests.RequestException:
+                return
+
+            weu_val = next(
+                (c.value for c in temp_session.cookies if c.name == "_WEU" and c.value),
+                None,
             )
-            resp.raise_for_status()
-        except requests.RequestException:
-            # appShow 可能 302 跳转，允许失败；只要 _WEU 被刷新即可
-            pass
+            if weu_val:
+                self._weu_store[app_id] = weu_val
 
     def _post(
         self,
@@ -330,10 +354,20 @@ class JWXTClient:
         *,
         referer: str | None = None,
     ) -> dict[str, Any]:
-        """``_emap_post`` 的快捷封装，自动拼接 URL 并处理异常。"""
+        """``_emap_post`` 的快捷封装，自动拼接 URL、附加隔离的 ``_WEU`` 并处理异常。"""
         url = _build_api_url(path)
+        app_id = getattr(self._weu_local, "app_id", None)
+        weu_val = self._weu_store.get(app_id) if app_id else None
+        req_cookies = {"_WEU": weu_val} if weu_val else None
         try:
-            return _emap_post(self.session, url, data, timeout=self.timeout, referer=referer)
+            return _emap_post(
+                self.session,
+                url,
+                data,
+                timeout=self.timeout,
+                referer=referer,
+                cookies=req_cookies,
+            )
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code in (401, 403):
                 raise NotLoggedInError(f"HTTP {exc.response.status_code} from {url}") from exc

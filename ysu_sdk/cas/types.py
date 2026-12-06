@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-type MFAMethod = Literal["sms", "cpdaily"]
+type MFAMethod = Literal["sms", "cpdaily", "weixin"]
+type WechatQRStatus = Literal["waiting", "scanned", "confirmed", "expired"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,9 +44,44 @@ class Step1Result:
     """``login_step1`` 的返回值。客户端据此决定下一步：
 
     - ``authenticated=True``：第一重就完成登录，无需 MFA；
-    - ``needs_mfa=True``：需调 :meth:`CASClient.request_mfa_code` 继续。
+    - ``needs_mfa=True``：需调 :meth:`CASClient.request_mfa_code` 或微信扫码 MFA 继续。
     """
 
     authenticated: bool
     needs_mfa: bool
     username: str
+
+
+@dataclass(frozen=True, slots=True)
+class AuthStatus:
+    """``inspect_auth_status`` 的返回值，区分未登录与卡在 MFA 状态。"""
+
+    authenticated: bool
+    needs_mfa: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WechatMFAContext:
+    """微信扫码 MFA 初始化上下文。"""
+
+    uuid: str
+    state: str
+    qr_image_url: str
+    oauth_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class WechatQRPollResult:
+    """微信扫码轮询结果。"""
+
+    status: WechatQRStatus
+    code: str = ""
+    errcode: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceTicket:
+    """CAS 签发的 Service Ticket 及其落地重定向 URL。"""
+
+    ticket: str
+    redirect_url: str

@@ -14,10 +14,15 @@ from ysu_sdk.cas.exceptions import (
     NotAuthenticatedError,
 )
 from ysu_sdk.cas.types import (
+    AuthStatus,
     CaptchaChallenge,
     MFAChallenge,
     MFAMethod,
+    ServiceTicket,
     Step1Result,
+    WechatMFAContext,
+    WechatQRPollResult,
+    WechatQRStatus,
 )
 
 __all__ = [
@@ -25,10 +30,15 @@ __all__ = [
     "CASClient",
     "CASCredential",
     # Types
+    "AuthStatus",
     "CaptchaChallenge",
     "MFAChallenge",
     "MFAMethod",
+    "ServiceTicket",
     "Step1Result",
+    "WechatMFAContext",
+    "WechatQRPollResult",
+    "WechatQRStatus",
     # Exceptions
     "CASError",
     "CASProtocolError",

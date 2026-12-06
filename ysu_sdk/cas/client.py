@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 import urllib.parse
+import uuid
 from typing import Any, Callable
 
 import requests
@@ -19,15 +20,21 @@ from ysu_sdk.cas._parser import (
 from ysu_sdk.cas.constants import (
     AUTH_INDEX_URL,
     AUTH_LOGIN_URL,
+    AUTH_LOGOUT_URL,
+    BFP_INFO_URL,
     CER_BASE_URL,
     CHECK_CAPTCHA_URL,
+    COMBINED_LOGIN_URL,
     DEFAULT_LOGIN_SERVICE,
     GET_CAPTCHA_URL,
+    MFA_FINGERPRINT_COOKIE,
     MFA_METHOD_TO_AUTH_CODE_TYPE,
     MFA_METHOD_TO_CODE,
     REAUTH_SEND_CODE_URL,
     REAUTH_SUBMIT_URL,
     REAUTH_TYPE_URL,
+    WECHAT_CALLBACK_URL,
+    WECHAT_POLL_BASE,
 )
 from ysu_sdk.cas.credential import CASCredential
 from ysu_sdk.cas.exceptions import (
@@ -41,14 +48,29 @@ from ysu_sdk.cas.exceptions import (
     NotAuthenticatedError,
 )
 from ysu_sdk.cas.types import (
+    AuthStatus,
     CaptchaChallenge,
     MFAChallenge,
     MFAMethod,
+    ServiceTicket,
     Step1Result,
+    WechatMFAContext,
+    WechatQRPollResult,
 )
 
 
 _TICKET_RE = re.compile(r"ticket=(ST-[^&\s]+)")
+_LOGIN_PAGE_CACHE_TTL_SECONDS = 60.0
+_DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) ysu-sdk"
+
+
+def _is_reauth_location(url: str) -> bool:
+    return "reAuthCheck" in url or "isMultifactor" in url
+
+
+def _is_unauthenticated_location(url: str) -> bool:
+    parsed = urllib.parse.urlparse(urllib.parse.urljoin(AUTH_LOGIN_URL, url))
+    return "/authserver/login" in parsed.path or _is_reauth_location(url)
 
 
 class CASClient:
@@ -68,23 +90,21 @@ class CASClient:
     ) -> None:
         self.session = session or requests.Session()
         self.timeout = timeout
+        self._login_page_cache: tuple[str, str, float] | None = None
         if credential is not None:
             credential.apply(self.session)
 
     # ──────────────────────────────────────────────────────────────────── #
-    # 状态
+    # 状态与设备指纹
     # ──────────────────────────────────────────────────────────────────── #
 
-    def is_authenticated(self) -> bool:
-        """判断当前 session 是否仍持有有效 TGC。
-
-        实现：``GET /authserver/index.do``，``allow_redirects=False``。
-        - 302 到登录页 → ``False``；
-        - 200 或 302 到非登录页 → ``True``。
+    def inspect_auth_status(self) -> AuthStatus:
+        """细粒度检查当前 session 的认证状态，区分未登录与卡在 MFA 页面。
 
         Raises:
             CASNetworkError: 网关不可达（连接被拒、超时、被 WAF 重置等）。
-                不会把传输层失败误报为「未认证」。
+            IPBlockedError: 当前 IP 被网关冻结。
+            CASProtocolError: 网关返回非预期状态码或缺少跳转目标。
         """
         try:
             resp = self.session.get(
@@ -94,10 +114,95 @@ class CASClient:
             )
         except requests.RequestException as exc:
             raise CASNetworkError(f"CAS gateway unreachable: {exc}") from exc
+
         if resp.status_code in (301, 302, 303, 307, 308):
             location = resp.headers.get("Location", "")
-            return "/authserver/login" not in location
-        return resp.status_code == 200
+            if not location:
+                raise CASProtocolError("CAS status redirect is missing its destination")
+            if _is_reauth_location(location):
+                return AuthStatus(authenticated=False, needs_mfa=True)
+            if _is_unauthenticated_location(location):
+                return AuthStatus(authenticated=False, needs_mfa=False)
+            return AuthStatus(authenticated=True, needs_mfa=False)
+
+        if resp.status_code == 200:
+            text = resp.text
+            if is_ip_frozen(text):
+                raise IPBlockedError("IP 被认证网关冻结，请稍后再试或联系管理员")
+            if _is_reauth_location(resp.url):
+                return AuthStatus(authenticated=False, needs_mfa=True)
+            if _is_unauthenticated_location(resp.url):
+                return AuthStatus(authenticated=False, needs_mfa=False)
+            if is_reauth_page(text):
+                return AuthStatus(authenticated=False, needs_mfa=True)
+            return AuthStatus(authenticated=True, needs_mfa=False)
+
+        if resp.status_code in (401, 403):
+            return AuthStatus(authenticated=False, needs_mfa=False)
+
+        raise CASProtocolError(f"CAS status request returned HTTP {resp.status_code}")
+
+    def is_authenticated(self) -> bool:
+        """判断当前 session 是否仍持有有效 TGC。"""
+        return self.inspect_auth_status().authenticated
+
+    def ensure_mfa_fingerprint(self, fingerprint: str | None = None) -> str | None:
+        """在无有效 ``CASTGC`` 时向网关登记浏览器设备指纹以信任当前会话。
+
+        注意：``/authserver/bfp/info`` 响应会下发 ``CASTGC=; Max-Age=0``，因此
+        仅当当前 session 尚未持有 ``CASTGC`` 且缺失指纹 Cookie 时才会请求该端点。
+        """
+        for cookie in self.session.cookies:
+            if cookie.name == MFA_FINGERPRINT_COOKIE and cookie.value:
+                return cookie.value
+
+        for cookie in self.session.cookies:
+            if cookie.name == "CASTGC" and cookie.value:
+                return None
+
+        bfp = fingerprint or uuid.uuid4().hex
+        try:
+            self.session.get(
+                BFP_INFO_URL,
+                params={"bfp": bfp, "_": int(time.time() * 1000)},
+                allow_redirects=False,
+                timeout=min(self.timeout, 10),
+            )
+        except requests.RequestException:
+            return None
+
+        for cookie in self.session.cookies:
+            if cookie.name == MFA_FINGERPRINT_COOKIE and cookie.value:
+                return cookie.value
+        return None
+
+    def prepare_login(self, *, force_refresh: bool = False) -> None:
+        """预热登录流程：登记 MFA 设备指纹并缓存登录页 HTML。"""
+        self.ensure_mfa_fingerprint()
+        self._get_login_page(force_refresh=force_refresh)
+
+    def logout(self) -> None:
+        """向 CAS 网关发起登出并清理本地 ``CASTGC`` 等登录态 Cookie。"""
+        tgc = ""
+        for cookie in self.session.cookies:
+            if cookie.name == "CASTGC" and cookie.value:
+                tgc = cookie.value
+                break
+        if tgc:
+            try:
+                self.session.get(
+                    AUTH_LOGOUT_URL,
+                    allow_redirects=True,
+                    timeout=self.timeout,
+                )
+            except requests.RequestException:
+                pass
+        self._login_page_cache = None
+        for cookie in list(self.session.cookies):
+            if cookie.name == "CASTGC":
+                self.session.cookies.clear(
+                    domain=cookie.domain, path=cookie.path, name=cookie.name
+                )
 
     def credential(self) -> CASCredential:
         """从当前 session 提取一份新鲜的 :class:`CASCredential`。"""
@@ -190,7 +295,18 @@ class CASClient:
             LoginFailedError: 用户名 / 密码错误。
             CASProtocolError: 登录页结构与预期不符。
         """
-        html = self._get_login_page()
+        html, final_url = self._get_login_page()
+        if "/authserver/login" not in final_url:
+            if _is_reauth_location(final_url) or is_reauth_page(html):
+                return Step1Result(authenticated=False, needs_mfa=True, username=username)
+            verified = self.inspect_auth_status()
+            if verified.authenticated:
+                self._login_page_cache = None
+                return Step1Result(authenticated=True, needs_mfa=False, username=username)
+            if verified.needs_mfa:
+                return Step1Result(authenticated=False, needs_mfa=True, username=username)
+            raise LoginFailedError("CAS session is not authenticated")
+
         fields = extract_hidden_fields(html, cllt="userNameLogin")
         execution = fields.get("execution")
         salt = fields.get("pwdEncryptSalt")
@@ -209,6 +325,7 @@ class CASClient:
             "dllt": "generalLogin",
             "lt": "",
             "execution": execution,
+            "rememberMe": "true",
         }
         encoded_service = urllib.parse.quote(DEFAULT_LOGIN_SERVICE, safe="")
         login_url = (
@@ -226,7 +343,17 @@ class CASClient:
             allow_redirects=False,
             timeout=self.timeout,
         )
-        return self._classify_step1_response(resp, username)
+        result = self._classify_step1_response(resp, username)
+        if result.authenticated:
+            verified = self.inspect_auth_status()
+            if not verified.authenticated:
+                if verified.needs_mfa:
+                    return Step1Result(
+                        authenticated=False, needs_mfa=True, username=username
+                    )
+                raise LoginFailedError("CAS session verification failed after login")
+            self._login_page_cache = None
+        return result
 
     def request_mfa_code(
         self,
@@ -280,7 +407,7 @@ class CASClient:
         res = result.get("res", "")
         msg = result.get("returnMessage", "")
 
-        if res in ("success", "cpdaily_success", "wechat_success"):
+        if res in ("success", "cpdaily_success", "wechat_success", "other_success"):
             return MFAChallenge(
                 method=method,
                 method_code=type_code,
@@ -307,6 +434,7 @@ class CASClient:
             "service": DEFAULT_LOGIN_SERVICE,
             "reAuthType": challenge.method_code,
             "isMultifactor": "true",
+            "skipTmpReAuth": "true",
             "dynamicCode": code,
             "password": "",
             "uuid": "",
@@ -359,9 +487,154 @@ class CASClient:
 
         # 兜底：再触发一次 CAS 登录看看是否已经认证
         if self.is_authenticated():
+            self._login_page_cache = None
             return self.credential()
 
         raise MFAFailedError("MFA submission did not produce a valid session")
+
+    # ──────────────────────────────────────────────────────────────────── #
+    # 微信扫码 MFA
+    # ──────────────────────────────────────────────────────────────────── #
+
+    def initiate_wechat_mfa(self) -> WechatMFAContext:
+        """初始化微信扫码 MFA，返回二维码 UUID、OAuth state 与扫码图片 URL。"""
+        referer = f"{CER_BASE_URL}/authserver/reAuthCheck/reAuthLoginView.do?isMultifactor=true"
+        success = urllib.parse.quote(DEFAULT_LOGIN_SERVICE, safe="")
+        url = (
+            f"{COMBINED_LOGIN_URL}?type=weixin&reAuth=2"
+            f"&success={success}&skipTmpReAuth=true"
+        )
+        resp = self.session.get(
+            url,
+            headers={"User-Agent": _DESKTOP_UA, "Referer": referer},
+            allow_redirects=False,
+            timeout=self.timeout,
+        )
+
+        wx_oauth_url = ""
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location", "")
+            if not location:
+                raise CASProtocolError(
+                    "combinedLogin.do returned redirect without Location header"
+                )
+            wx_oauth_url = location
+        elif resp.status_code == 200:
+            if "open.weixin.qq.com" in resp.url:
+                wx_oauth_url = resp.url
+            else:
+                meta_match = re.search(
+                    r'content="0;\s*url=([^"]+)"', resp.text, re.IGNORECASE
+                )
+                if meta_match:
+                    wx_oauth_url = meta_match.group(1)
+                else:
+                    raise CASProtocolError(
+                        "combinedLogin.do returned status 200 without WeChat redirect"
+                    )
+        else:
+            raise CASProtocolError(
+                f"unexpected status {resp.status_code} from combinedLogin.do"
+            )
+
+        parsed = urllib.parse.urlparse(wx_oauth_url)
+        state = urllib.parse.parse_qs(parsed.query).get("state", [None])[0]
+        if not state:
+            raise CASProtocolError("WeChat OAuth URL missing state parameter")
+
+        wx_resp = self.session.get(
+            wx_oauth_url,
+            headers={"User-Agent": _DESKTOP_UA, "Accept": "text/html"},
+            allow_redirects=True,
+            timeout=min(self.timeout, 10),
+        )
+        qr_match = re.search(r"/connect/qrcode/([a-zA-Z0-9]+)", wx_resp.text)
+        if not qr_match:
+            raise CASProtocolError(
+                "could not extract WeChat QR UUID from OAuth page"
+            )
+        qr_uuid = qr_match.group(1)
+        return WechatMFAContext(
+            uuid=qr_uuid,
+            state=state,
+            qr_image_url=f"https://open.weixin.qq.com/connect/qrcode/{qr_uuid}",
+            oauth_url=wx_oauth_url,
+        )
+
+    def poll_wechat_qr(
+        self,
+        qr_uuid: str,
+        *,
+        last_errcode: int | None = None,
+    ) -> WechatQRPollResult:
+        """轮询微信扫码状态。"""
+        params: dict[str, Any] = {"uuid": qr_uuid}
+        if last_errcode is not None:
+            params["last"] = last_errcode
+        resp = self.session.get(
+            WECHAT_POLL_BASE,
+            params=params,
+            headers={
+                "Referer": "https://open.weixin.qq.com/",
+                "User-Agent": _DESKTOP_UA,
+            },
+            allow_redirects=True,
+            timeout=min(self.timeout, 30),
+        )
+        errcode_match = re.search(r"window\.wx_errcode=(\d+)", resp.text)
+        code_match = re.search(r"window\.wx_code='([^']*)'", resp.text)
+        errcode = int(errcode_match.group(1)) if errcode_match else None
+        code = code_match.group(1) if code_match else ""
+
+        if errcode == 405 and code:
+            return WechatQRPollResult(status="confirmed", code=code, errcode=errcode)
+        if errcode == 404:
+            return WechatQRPollResult(status="scanned", errcode=errcode)
+        if errcode in (408, 403):
+            return WechatQRPollResult(status="waiting", errcode=errcode)
+        return WechatQRPollResult(status="expired", errcode=errcode)
+
+    def complete_wechat_mfa(self, code: str, state: str) -> CASCredential:
+        """使用微信扫码确认返回的 ``code`` 与 ``state`` 完成 CAS 登录。"""
+        callback_url = (
+            f"{WECHAT_CALLBACK_URL}?code={urllib.parse.quote(code, safe='')}"
+            f"&state={urllib.parse.quote(state, safe='')}"
+        )
+        resp = self.session.get(
+            callback_url,
+            headers={"Referer": "https://open.weixin.qq.com/"},
+            allow_redirects=False,
+            timeout=self.timeout,
+        )
+        if resp.status_code == 200:
+            resp = self.session.get(
+                AUTH_LOGIN_URL,
+                headers={"Referer": callback_url},
+                allow_redirects=False,
+                timeout=self.timeout,
+            )
+
+        for _ in range(10):
+            if resp.status_code not in (301, 302, 303, 307, 308):
+                break
+            location = resp.headers.get("Location", "")
+            if not location:
+                break
+            next_url = urllib.parse.urljoin(resp.url, location)
+            if "ticket=" in next_url and "/authserver/login" not in next_url:
+                resp = self.session.get(
+                    next_url, allow_redirects=True, timeout=self.timeout
+                )
+                break
+            resp = self.session.get(
+                next_url, allow_redirects=False, timeout=self.timeout
+            )
+
+        if self.is_authenticated():
+            self._login_page_cache = None
+            return self.credential()
+
+        raise CASProtocolError("WeChat MFA completed but session not established")
 
     # ──────────────────────────────────────────────────────────────────── #
     # 跨 service 出票
@@ -399,10 +672,20 @@ class CASClient:
         except requests.RequestException as exc:
             raise CASProtocolError(f"authorize redirect chain failed: {exc}") from exc
 
-        # 落地页要么就是 service_url 本身，要么至少不能是 CAS 登录页
-        if "/authserver/login" in resp.url:
+        # 落地页要么就是 service_url 本身，要么至少不能是 CAS 登录页/MFA 页/IP 冻结页
+        final_parsed = urllib.parse.urlparse(resp.url)
+        cas_origin = urllib.parse.urlparse(AUTH_LOGIN_URL).netloc
+        service_origin = urllib.parse.urlparse(service_url).netloc
+        on_cas = final_parsed.netloc == cas_origin
+        if on_cas and is_ip_frozen(resp.text):
+            raise IPBlockedError("IP 被认证网关冻结，请稍后再试或联系管理员")
+        if (
+            _is_unauthenticated_location(resp.url)
+            or (on_cas and service_origin != cas_origin)
+            or (on_cas and is_reauth_page(resp.text))
+        ):
             raise NotAuthenticatedError(
-                "CAS bounced back to login page; TGC missing or expired"
+                "CAS bounced back to login or MFA page; TGC missing or expired"
             )
 
         # 把目标 session 上的 cer cookie（含轮换后的 happyVoyage）回流到 self.session
@@ -410,48 +693,107 @@ class CASClient:
 
         return target
 
+    def acquire_service_ticket(self, service_url: str) -> ServiceTicket:
+        """为 ``service_url`` 获取一次性 Service Ticket（支持同域多跳及异常页检测）。"""
+        parsed_service = urllib.parse.urlparse(service_url)
+        if parsed_service.scheme not in ("http", "https") or not parsed_service.netloc:
+            raise CASProtocolError(f"invalid CAS service URL: {service_url!r}")
+
+        cas_origin = urllib.parse.urlparse(AUTH_LOGIN_URL).netloc
+        ticket_session = requests.Session()
+        CASCredential.from_session(self.session).apply(ticket_session)
+
+        current_url = (
+            f"{AUTH_LOGIN_URL}?service={urllib.parse.quote(service_url, safe='')}"
+        )
+        max_same_origin_redirects = 3
+
+        for hop in range(max_same_origin_redirects + 1):
+            try:
+                resp = ticket_session.get(
+                    current_url, allow_redirects=False, timeout=self.timeout
+                )
+            except requests.RequestException as exc:
+                raise CASProtocolError(f"CAS ticket request failed: {exc}") from exc
+
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location", "")
+                if not location:
+                    raise CASProtocolError("CAS ticket redirect missing Location header")
+                resolved = urllib.parse.urljoin(current_url, location)
+                if _is_unauthenticated_location(resolved) or _is_reauth_location(
+                    resolved
+                ):
+                    raise NotAuthenticatedError(
+                        "CAS requires login or secondary authentication"
+                    )
+                m = _TICKET_RE.search(resolved)
+                if m:
+                    CASCredential.from_session(ticket_session).apply(self.session)
+                    return ServiceTicket(ticket=m.group(1), redirect_url=resolved)
+                if (
+                    urllib.parse.urlparse(resolved).netloc == cas_origin
+                    and hop < max_same_origin_redirects
+                ):
+                    current_url = resolved
+                    continue
+                raise CASProtocolError("CAS redirect did not include a service ticket")
+
+            if resp.status_code in (401, 403):
+                raise NotAuthenticatedError(
+                    "CAS requires login or secondary authentication"
+                )
+            if resp.status_code >= 400:
+                raise CASProtocolError(
+                    f"CAS ticket request returned HTTP {resp.status_code}"
+                )
+            if 200 <= resp.status_code < 300:
+                if is_ip_frozen(resp.text):
+                    raise IPBlockedError("IP 被认证网关冻结，请稍后再试或联系管理员")
+                if is_reauth_page(resp.text) or _is_unauthenticated_location(
+                    resp.url or current_url
+                ):
+                    raise NotAuthenticatedError(
+                        "CAS requires login or secondary authentication"
+                    )
+            raise CASProtocolError("CAS did not issue a service ticket")
+
+        raise CASProtocolError("CAS ticket acquisition exceeded redirect limit")
+
     def get_service_ticket(self, service_url: str) -> str:
-        """更底层：仅从 302 ``Location`` 头里解析出 ST。
+        """更底层：为 ``service_url`` 获取 ST 字符串。
 
         一般用户不需要直接调这个；用 :meth:`authorize` 即可。
-
-        Raises:
-            CASProtocolError: 没拿到 302 或 Location 里不含 ticket。
-            NotAuthenticatedError: 服务端 302 回了登录页。
         """
-        encoded = urllib.parse.quote(service_url, safe="")
-        url = f"{AUTH_LOGIN_URL}?service={encoded}"
-        resp = self.session.get(url, allow_redirects=False, timeout=self.timeout)
-
-        if resp.status_code not in (301, 302, 303, 307, 308):
-            raise CASProtocolError(
-                f"expected redirect from CAS, got status {resp.status_code}"
-            )
-
-        location = resp.headers.get("Location", "")
-        if "/authserver/login" in location:
-            raise NotAuthenticatedError(
-                "CAS redirected back to login page; TGC missing or expired"
-            )
-
-        m = _TICKET_RE.search(location)
-        if not m:
-            raise CASProtocolError(f"no ST ticket in Location header: {location!r}")
-        return m.group(1)
+        return self.acquire_service_ticket(service_url).ticket
 
     # ──────────────────────────────────────────────────────────────────── #
     # 内部辅助
     # ──────────────────────────────────────────────────────────────────── #
 
-    def _get_login_page(self) -> str:
-        """拉取 CAS 登录页 HTML（使用 stub service URL）。"""
-        resp = self.session.get(
-            AUTH_LOGIN_URL,
-            params={"service": DEFAULT_LOGIN_SERVICE},
-            timeout=self.timeout,
-        )
+    def _get_login_page(self, *, force_refresh: bool = False) -> tuple[str, str]:
+        """拉取 CAS 登录页 HTML 与最终 URL（带短期缓存及失效 TGC 清理）。"""
+        if not force_refresh and self._login_page_cache is not None:
+            cached_html, cached_url, cached_ts = self._login_page_cache
+            if time.monotonic() - cached_ts < _LOGIN_PAGE_CACHE_TTL_SECONDS:
+                return cached_html, cached_url
+
+        self.ensure_mfa_fingerprint()
+        url = f"{AUTH_LOGIN_URL}?service={urllib.parse.quote(DEFAULT_LOGIN_SERVICE, safe='')}"
+        resp = self.session.get(url, allow_redirects=True, timeout=self.timeout)
+        if "/authserver/login" in resp.url:
+            has_tgc = any(c.name == "CASTGC" for c in self.session.cookies)
+            if has_tgc:
+                for c in list(self.session.cookies):
+                    if c.name == "CASTGC":
+                        self.session.cookies.clear(
+                            domain=c.domain, path=c.path, name=c.name
+                        )
+                resp = self.session.get(url, allow_redirects=True, timeout=self.timeout)
+
         resp.raise_for_status()
-        return resp.text
+        self._login_page_cache = (resp.text, resp.url, time.monotonic())
+        return resp.text, resp.url
 
     def _classify_step1_response(
         self,
