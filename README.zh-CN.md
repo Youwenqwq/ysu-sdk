@@ -1,6 +1,6 @@
 # ysu-sdk
 
-> **已归档（Archived）：** 截至 2026-12-06，本 Python SDK 仍然可用，但存在 WAF 流控相关问题且已不再维护。请迁移至 Go 版本 SDK 与单文件 CLI：**[Youwenqwq/ysu-sdk-go](https://github.com/Youwenqwq/ysu-sdk-go)**。
+> **已归档（Archived）：** 截至 2026-12-06，本 Python SDK 仍然可用，但存在 WAF 流控相关问题且已不再维护。请迁移至 Go 版本 SDK 与单文件 CLI：**[Youwenqwq/ysu-go](https://github.com/Youwenqwq/ysu-go)**。
 >
 > [English](README.md) | [中文](README.zh-CN.md)
 
